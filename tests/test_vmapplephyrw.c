@@ -16,12 +16,20 @@ enum mock_mode {
     MOCK_ON = 0,
     MOCK_OFF_UNSUPPORTED = 1,
     MOCK_OFF_SIGILL = 2,
+    MOCK_NO_INFO_SIGILL = 3,
+    MOCK_NO_INFO_UNSUPPORTED = 4,
+    MOCK_PARTIAL_INFO = 5,
 };
 
 static enum mock_mode g_mode = MOCK_ON;
 static uint8_t g_ram[24];
 static uint64_t g_sizes;
 static uint64_t g_calls;
+
+static const uint8_t g_mock_uuid[16] = {
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+};
 
 int64_t vmapplephyrw_host_call(uint64_t function, uint64_t pa, uint64_t size,
                                uint64_t value, uint64_t *out_value) {
@@ -32,6 +40,73 @@ int64_t vmapplephyrw_host_call(uint64_t function, uint64_t pa, uint64_t size,
     }
     if (g_mode == MOCK_OFF_UNSUPPORTED) {
         return VMAPPLEPHYRW_HOST_UNSUPPORTED;
+    }
+    if (function == VMAPPLEPHYRW_HOST_PHYS_INFO) {
+        if (g_mode == MOCK_NO_INFO_SIGILL) {
+            raise(SIGILL);
+            return VMAPPLEPHYRW_HOST_UNSUPPORTED;
+        }
+        if (g_mode == MOCK_NO_INFO_UNSUPPORTED) {
+            return VMAPPLEPHYRW_HOST_UNSUPPORTED;
+        }
+        uint64_t v = 0;
+        switch (pa) {
+            case VMAPPLEPHYRW_HOST_INFO_ABI_VERSION:
+                v = VMAPPLEPHYRW_INFO_ABI_VERSION;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_PAGE_SIZE:
+                v = 16384ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_KERNEL_SLIDE:
+                if (g_mode == MOCK_PARTIAL_INFO) return VMAPPLEPHYRW_HOST_NOTHING;
+                v = 0x12340000ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_KERNEL_BASE:
+                if (g_mode == MOCK_PARTIAL_INFO) return VMAPPLEPHYRW_HOST_NOTHING;
+                v = 0xfffffe0019344000ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_KC_BASE:
+                if (g_mode == MOCK_PARTIAL_INFO) return VMAPPLEPHYRW_HOST_NOTHING;
+                v = 0xfffffe0019340000ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_KERNEL_PA:
+                if (g_mode == MOCK_PARTIAL_INFO) return VMAPPLEPHYRW_HOST_NOTHING;
+                v = 0x802004000ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_KC_PA:
+                if (g_mode == MOCK_PARTIAL_INFO) return VMAPPLEPHYRW_HOST_NOTHING;
+                v = 0x802000000ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_TTBR1_EL1:
+                v = 0x0001000801000000ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_TCR_EL1:
+                v = 0x0000001259593519ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_MAIR_EL1:
+                v = 0x0044ff0c080400ffULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_KERNEL_UUID_LO:
+                if (g_mode == MOCK_PARTIAL_INFO) return VMAPPLEPHYRW_HOST_NOTHING;
+                memcpy(&v, g_mock_uuid, 8);
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_KERNEL_UUID_HI:
+                if (g_mode == MOCK_PARTIAL_INFO) return VMAPPLEPHYRW_HOST_NOTHING;
+                memcpy(&v, g_mock_uuid + 8, 8);
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_DRAM_BASE:
+                v = 0x800000000ULL;
+                break;
+            case VMAPPLEPHYRW_HOST_INFO_DRAM_SIZE:
+                v = 0x100000000ULL;
+                break;
+            default:
+                return VMAPPLEPHYRW_HOST_BAD_ACCESS;
+        }
+        if (out_value) {
+            *out_value = v;
+        }
+        return VMAPPLEPHYRW_HOST_DONE;
     }
     if (function != VMAPPLEPHYRW_HOST_PHYS_READ && function != VMAPPLEPHYRW_HOST_PHYS_WRITE) {
         return VMAPPLEPHYRW_HOST_UNSUPPORTED;
@@ -176,12 +251,80 @@ static void test_cli_parse(void) {
     assert(vmapplephyrw_parse_u64("-1", &v) != 0);
     assert(vmapplephyrw_parse_u64("", &v) != 0);
     assert(vmapplephyrw_parse_u64("0x1z", &v) != 0);
+
+    char uuid[37];
+    vmapplephyrw_format_uuid(g_mock_uuid, uuid);
+    assert(strcmp(uuid, "01234567-89AB-CDEF-FEDC-BA9876543210") == 0);
+}
+
+static void test_info(void) {
+    vmapplephyrw_info_t info;
+    uint8_t zero_uuid[16];
+    memset(zero_uuid, 0, sizeof(zero_uuid));
+
+    assert(vmapplephyrw_get_info(NULL) == EINVAL);
+
+    /* Disabled modes match probe: ENOTSUP with zeroed struct. */
+    g_mode = MOCK_OFF_SIGILL;
+    assert(vmapplephyrw_probe() == ENOTSUP);
+    memset(&info, 0xff, sizeof(info));
+    assert(vmapplephyrw_get_info(&info) == ENOTSUP);
+    assert(info.abi_version == 0 && info.kernel_base == 0);
+
+    g_mode = MOCK_OFF_UNSUPPORTED;
+    assert(vmapplephyrw_probe() == ENOTSUP);
+    assert(vmapplephyrw_get_info(&info) == ENOTSUP);
+
+    /* Older hypervisor supporting READ/WRITE but not INFO: returns ENOTSUP without crashing. */
+    g_mode = MOCK_NO_INFO_SIGILL;
+    assert(vmapplephyrw_probe() == 0);
+    assert(vmapplephyrw_get_info(&info) == ENOTSUP);
+
+    g_mode = MOCK_NO_INFO_UNSUPPORTED;
+    assert(vmapplephyrw_probe() == 0);
+    assert(vmapplephyrw_get_info(&info) == ENOTSUP);
+
+    /* Full info available. */
+    g_mode = MOCK_ON;
+    assert(vmapplephyrw_probe() == 0);
+    assert(vmapplephyrw_get_info(&info) == 0);
+    assert(info.abi_version == VMAPPLEPHYRW_INFO_ABI_VERSION);
+    assert(info.page_size == 16384U);
+    assert(info.kernel_slide == 0x12340000ULL);
+    assert(info.kernel_base == 0xfffffe0019344000ULL);
+    assert(info.kc_base == 0xfffffe0019340000ULL);
+    assert(info.kernel_pa == 0x802004000ULL);
+    assert(info.kc_pa == 0x802000000ULL);
+    assert(info.ttbr1_el1 == 0x0001000801000000ULL);
+    assert(info.tcr_el1 == 0x0000001259593519ULL);
+    assert(info.mair_el1 == 0x0044ff0c080400ffULL);
+    assert(info.dram_base == 0x800000000ULL);
+    assert(info.dram_size == 0x100000000ULL);
+    assert(memcmp(info.kernel_uuid, g_mock_uuid, 16) == 0);
+
+    /* Partial info (missing kernel/UUID fields stay zeroed while live regs succeed). */
+    g_mode = MOCK_PARTIAL_INFO;
+    assert(vmapplephyrw_get_info(&info) == 0);
+    assert(info.abi_version == VMAPPLEPHYRW_INFO_ABI_VERSION);
+    assert(info.page_size == 16384U);
+    assert(info.kernel_slide == 0ULL);
+    assert(info.kernel_base == 0ULL);
+    assert(info.kc_base == 0ULL);
+    assert(info.kernel_pa == 0ULL);
+    assert(info.kc_pa == 0ULL);
+    assert(info.ttbr1_el1 == 0x0001000801000000ULL);
+    assert(info.tcr_el1 == 0x0000001259593519ULL);
+    assert(info.mair_el1 == 0x0044ff0c080400ffULL);
+    assert(info.dram_base == 0x800000000ULL);
+    assert(info.dram_size == 0x100000000ULL);
+    assert(memcmp(info.kernel_uuid, zero_uuid, 16) == 0);
 }
 
 int main(void) {
     test_probe_modes();
     test_loads_and_stores();
     test_any_length();
+    test_info();
     test_libkrw_plugin();
     test_cli_parse();
     printf("libvmapplephyrw C unit tests: ALL PASSED\n");

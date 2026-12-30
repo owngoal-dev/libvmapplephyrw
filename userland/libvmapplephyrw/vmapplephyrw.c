@@ -44,8 +44,12 @@ static int host_rc_to_errno(int64_t rc) {
     }
 }
 
-int vmapplephyrw_probe(void) {
-    volatile int available = 0;
+static int64_t safe_host_call(uint64_t function, uint64_t arg1, uint64_t arg2,
+                              uint64_t arg3, uint64_t *out_value,
+                              int *out_trapped) {
+    volatile int64_t rc = VMAPPLEPHYRW_HOST_UNSUPPORTED;
+    volatile int trapped = 1;
+    uint64_t value = 0;
     struct sigaction sa;
 
     memset(&sa, 0, sizeof(sa));
@@ -57,17 +61,32 @@ int vmapplephyrw_probe(void) {
     if (sigaction(SIGILL, &sa, &g_prev_sigill) == 0) {
         if (sigsetjmp(g_probe_jmp, 1) == 0) {
             g_probing = 1;
-            int64_t rc = vmapplephyrw_host_call(VMAPPLEPHYRW_HOST_PHYS_READ, 0ULL, 0ULL, 0ULL, NULL);
+            rc = vmapplephyrw_host_call(function, arg1, arg2, arg3, &value);
             g_probing = 0;
-            available = (rc == VMAPPLEPHYRW_HOST_BAD_ACCESS);
+            trapped = 0;
         } else {
             g_probing = 0;
-            available = 0;
+            trapped = 1;
         }
         (void)sigaction(SIGILL, &g_prev_sigill, NULL);
     }
-    atomic_store_explicit(&g_state, available ? 1 : -1, memory_order_release);
     pthread_mutex_unlock(&g_probe_mu);
+
+    if (out_trapped) {
+        *out_trapped = trapped;
+    }
+    if (!trapped && out_value) {
+        *out_value = value;
+    }
+    return rc;
+}
+
+int vmapplephyrw_probe(void) {
+    int trapped = 1;
+    int64_t rc = safe_host_call(VMAPPLEPHYRW_HOST_PHYS_READ, 0ULL, 0ULL, 0ULL,
+                                NULL, &trapped);
+    int available = (!trapped && rc == VMAPPLEPHYRW_HOST_BAD_ACCESS);
+    atomic_store_explicit(&g_state, available ? 1 : -1, memory_order_release);
     return available ? 0 : ENOTSUP;
 }
 
@@ -80,6 +99,121 @@ static int ensure_available(void) {
         return ENOTSUP;
     }
     return vmapplephyrw_probe();
+}
+
+static int query_info_key(uint64_t key, uint64_t *out_value) {
+    uint64_t value = 0;
+    int64_t rc = vmapplephyrw_host_call(VMAPPLEPHYRW_HOST_PHYS_INFO, key, 0ULL,
+                                        0ULL, &value);
+    if (rc == VMAPPLEPHYRW_HOST_DONE) {
+        *out_value = value;
+        return 1;
+    }
+    if (rc == VMAPPLEPHYRW_HOST_UNSUPPORTED) {
+        return -1;
+    }
+    return 0;
+}
+
+int vmapplephyrw_get_info(vmapplephyrw_info_t *out_info) {
+    if (!out_info) {
+        return EINVAL;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+
+    int err = ensure_available();
+    if (err != 0) {
+        return err;
+    }
+
+    /* Probe INFO support with SIGILL protection for older hosts without INFO. */
+    uint64_t value = 0;
+    int trapped = 1;
+    int64_t rc = safe_host_call(VMAPPLEPHYRW_HOST_PHYS_INFO,
+                                VMAPPLEPHYRW_HOST_INFO_ABI_VERSION, 0ULL, 0ULL,
+                                &value, &trapped);
+    if (trapped || rc != VMAPPLEPHYRW_HOST_DONE || value == 0ULL) {
+        return ENOTSUP;
+    }
+    out_info->abi_version = (uint32_t)value;
+
+    int st = 0;
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_PAGE_SIZE, &value)) > 0) {
+        out_info->page_size = (uint32_t)value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_KERNEL_SLIDE, &value)) > 0) {
+        out_info->kernel_slide = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_KERNEL_BASE, &value)) > 0) {
+        out_info->kernel_base = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_KC_BASE, &value)) > 0) {
+        out_info->kc_base = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_KERNEL_PA, &value)) > 0) {
+        out_info->kernel_pa = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_KC_PA, &value)) > 0) {
+        out_info->kc_pa = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_TTBR1_EL1, &value)) > 0) {
+        out_info->ttbr1_el1 = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_TCR_EL1, &value)) > 0) {
+        out_info->tcr_el1 = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_MAIR_EL1, &value)) > 0) {
+        out_info->mair_el1 = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_DRAM_BASE, &value)) > 0) {
+        out_info->dram_base = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+    if ((st = query_info_key(VMAPPLEPHYRW_HOST_INFO_DRAM_SIZE, &value)) > 0) {
+        out_info->dram_size = value;
+    } else if (st < 0) {
+        goto unsupported;
+    }
+
+    uint64_t uuid_lo = 0, uuid_hi = 0;
+    int st_lo = query_info_key(VMAPPLEPHYRW_HOST_INFO_KERNEL_UUID_LO, &uuid_lo);
+    if (st_lo < 0) {
+        goto unsupported;
+    }
+    int st_hi = query_info_key(VMAPPLEPHYRW_HOST_INFO_KERNEL_UUID_HI, &uuid_hi);
+    if (st_hi < 0) {
+        goto unsupported;
+    }
+    if (st_lo > 0 && st_hi > 0) {
+        for (size_t i = 0; i < 8; i++) {
+            out_info->kernel_uuid[i] = (uint8_t)(uuid_lo >> (i * 8U));
+            out_info->kernel_uuid[8 + i] = (uint8_t)(uuid_hi >> (i * 8U));
+        }
+    }
+    return 0;
+
+unsupported:
+    memset(out_info, 0, sizeof(*out_info));
+    return ENOTSUP;
 }
 
 static int valid_width(uint64_t pa, uint32_t size) {

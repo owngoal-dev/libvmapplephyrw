@@ -14,7 +14,9 @@
 int main(void) {
 #if defined(__aarch64__) || defined(__arm64__)
     uint64_t value = 0xdeadbeefULL;
+    vmapplephyrw_info_t info;
     assert(vmapplephyrw_probe() == ENOTSUP);
+    assert(vmapplephyrw_get_info(&info) == ENOTSUP);
     assert(pr64(0x800000000ULL, &value) == ENOTSUP);
     assert(value == 0xdeadbeefULL);
     assert(pw64(0x800000000ULL, 0ULL) == ENOTSUP);
